@@ -5,11 +5,12 @@ import discord
 import requests
 
 TOKEN = os.environ["DISCORD_TOKEN"]
-GEMINI_API_KEY = os.environ.get(
-    "GEMINI_API_KEY",
-    "AQ.Ab8RN6LsPcgwU4Z45LkjdhQDkYyl_5LVK89D42huoB6t1UCDew",
-)
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# Variáveis criadas automaticamente pela IA da Bot-Hosting
+AI_BASE_URL = os.environ.get("OPENAI_BASE_URL") or os.environ.get("BOTHOSTING_AI_BASE_URL")
+AI_API_KEY = os.environ.get("OPENAI_API_KEY") or os.environ.get("BOTHOSTING_AI_API_KEY")
+AI_MODEL = os.environ.get("BOTHOSTING_AI_MODEL", "gemini-3.8-flash")
+
 COMANDO = "!kent"
 
 INSTRUCAO = (
@@ -23,34 +24,40 @@ client = discord.Client(intents=intents)
 
 
 def gerar_resposta(pergunta: str) -> str:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
-    )
+    if not AI_BASE_URL or not AI_API_KEY:
+        print("Faltam OPENAI_BASE_URL / OPENAI_API_KEY. Ative a IA na aba IA.", flush=True)
+        return "A IA ainda não está ativada na hospedagem."
+
     resp = requests.post(
-        url,
+        f"{AI_BASE_URL.rstrip('/')}/chat/completions",
         headers={
-            "x-goog-api-key": GEMINI_API_KEY,
+            "Authorization": f"Bearer {AI_API_KEY}",
             "Content-Type": "application/json",
         },
         json={
-            "systemInstruction": {"parts": [{"text": INSTRUCAO}]},
-            "contents": [{"role": "user", "parts": [{"text": pergunta}]}],
+            "model": AI_MODEL,
+            "messages": [
+                {"role": "system", "content": INSTRUCAO},
+                {"role": "user", "content": pergunta},
+            ],
         },
         timeout=60,
     )
-    resp.raise_for_status()
-    dados = resp.json()
+
+    if resp.status_code != 200:
+        print("Erro da IA:", resp.status_code, resp.text[:500], flush=True)
+        return f"Erro da IA ({resp.status_code}). Veja o Console da hospedagem."
+
     try:
-        partes = dados["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in partes) or "Sem resposta."
-    except (KeyError, IndexError):
-        return "A IA não retornou resposta para essa pergunta."
+        return resp.json()["choices"][0]["message"]["content"] or "Sem resposta."
+    except (KeyError, IndexError, ValueError):
+        print("Resposta inesperada:", resp.text[:500], flush=True)
+        return "A IA devolveu uma resposta inesperada."
 
 
 @client.event
 async def on_ready():
-    print(f"C.K Bot online como {client.user}")
+    print(f"C.K Bot online como {client.user}", flush=True)
 
 
 @client.event
@@ -71,7 +78,7 @@ async def on_message(message: discord.Message):
         try:
             resposta = await asyncio.to_thread(gerar_resposta, pergunta)
         except Exception as erro:
-            print("Erro na IA:", erro)
+            print("Erro ao falar com a IA:", repr(erro), flush=True)
             resposta = "Deu um erro ao falar com a IA. Tente de novo."
 
     # Discord limita cada mensagem a 2000 caracteres
