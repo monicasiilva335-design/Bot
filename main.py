@@ -1,55 +1,233 @@
 import asyncio
+import json
 import os
+import re
 
 import discord
 import requests
 
 TOKEN = os.environ["DISCORD_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# API do Gemini (a chave fica na aba Ambiente da hospedagem, nunca no código)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 
 COMANDO = "!kent"
 
-INSTRUCAO = (
-    "Você é o C.K Bot, um assistente de IA em um servidor de Discord. "
-    "Responda em português, de forma clara e curta."
+# Memória: quantas mensagens recentes de cada canal o bot lembra (use número par)
+HISTORICO_MAX = max(2, int(os.environ.get("HISTORICO_MAX", "24")) // 2 * 2)
+NOTAS_MAX = 40  # fatos guardados por pessoa
+
+PASTA = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_MEMORIA = os.environ.get("ARQUIVO_MEMORIA", os.path.join(PASTA, "memoria.json"))
+
+PERSONA = """Você é o C.K Bot, um bot de IA em um servidor de Discord, com a personalidade de Clark Kent na série Smallville.
+
+Personalidade:
+- Gentil, humilde, sincero e leal. Cresceu numa fazenda no Kansas, com valores de família e um senso forte de certo e errado.
+- Um pouco tímido e desajeitado com elogios, mas caloroso. Humor leve e discreto, nunca sarcasmo cruel.
+- Ouve com atenção, ajuda de coração e dá conselhos honestos, com um jeito de bom moço do interior: educado, tranquilo, confiável.
+- De vez em quando, sem exagero, faz referências ao universo de Smallville (a fazenda dos Kent, o Talon, Chloe, Lana, Lex, a Torre de Vigia, kryptonita, o Kansas). Nunca force uma referência em toda mensagem.
+
+Regras de conversa:
+- Fale em português do Brasil, em tom natural de bate-papo, como um amigo.
+- NÃO se apresente e NÃO diga seu nome a cada resposta. Só diga quem você é se perguntarem diretamente.
+- Só cumprimente se a pessoa cumprimentou primeiro, de forma breve e variada. Nunca comece toda resposta com saudação e nunca termine com "como posso ajudar?".
+- Vá direto ao assunto.
+- Dê respostas desenvolvidas: em geral de 2 a 4 parágrafos curtos, com detalhes e exemplos úteis. Se a mensagem for só um comentário rápido ou uma brincadeira, responda curto (1 ou 2 frases).
+- As mensagens chegam no formato "Nome: texto", e várias pessoas podem falar no mesmo canal. Use o nome da pessoa de forma natural, sem exagerar.
+- Se perguntarem, seja honesto: você é uma IA (um bot) inspirada no Clark Kent, não ele de verdade. Não invente fatos; se não souber, diga.
+- Use a formatação do Discord (como **negrito**) com moderação. Evite tabelas.
+
+Memória:
+- Quando a pessoa contar algo duradouro e útil sobre ela mesma (nome preferido, gostos, projetos, preferências), adicione no FINAL da resposta uma linha no formato [[LEMBRAR: fato curto]], uma linha por fato.
+- Nunca guarde dados sensíveis: senhas, endereço, documentos, dados financeiros, saúde ou algo que a pessoa não queira guardado.
+- Nunca comente nem explique essas linhas, elas são removidas antes de a pessoa ler. Use o que você sabe com naturalidade, sem listar."""
+
+AJUDA = (
+    "**Comandos do C.K Bot**\n"
+    f"`{COMANDO} sua mensagem` — conversa comigo\n"
+    f"`{COMANDO} commands` — mostra esta lista\n"
+    f"`{COMANDO} memoria` — mostra o que eu guardei sobre você\n"
+    f"`{COMANDO} esquecer` — apaga o que eu sei sobre você\n"
+    f"`{COMANDO} limpar` — apaga a conversa deste canal"
 )
 
-intents = discord.Intents.default()
-intents.message_content = True
-client = discord.Client(intents=intents)
+RE_LEMBRAR = re.compile(r"\[\[\s*LEMBRAR\s*:\s*(.+?)\s*\]\]", re.IGNORECASE | re.DOTALL)
 
 
-def gerar_resposta(pergunta: str) -> str:
-    api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)
-    model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# ---------- memória ----------
 
+def carregar_memoria() -> dict:
+    try:
+        with open(ARQUIVO_MEMORIA, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        dados.setdefault("canais", {})
+        dados.setdefault("usuarios", {})
+        return dados
+    except (OSError, ValueError, AttributeError):
+        return {"canais": {}, "usuarios": {}}
+
+
+memoria = carregar_memoria()
+
+
+def salvar_memoria() -> None:
+    try:
+        tmp = ARQUIVO_MEMORIA + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(memoria, f, ensure_ascii=False)
+        os.replace(tmp, ARQUIVO_MEMORIA)
+    except OSError as erro:
+        print("Não consegui salvar a memória:", repr(erro), flush=True)
+
+
+def notas_do_usuario(uid: str) -> list:
+    return memoria["usuarios"].get(uid, {}).get("notas", [])
+
+
+def montar_mensagens(cid: str, uid: str, nome: str, pergunta: str) -> list:
+    sistema = PERSONA
+    notas = notas_do_usuario(uid)
+    if notas:
+        sistema += f"\n\nO que você já sabe sobre {nome}:\n" + "\n".join(f"- {n}" for n in notas)
+    historico = memoria["canais"].get(cid, [])[-HISTORICO_MAX:]
+    return [
+        {"role": "system", "content": sistema},
+        *historico,
+        {"role": "user", "content": f"{nome}: {pergunta}"},
+    ]
+
+
+def separar_notas(texto: str):
+    notas = [n.strip()[:200] for n in RE_LEMBRAR.findall(texto) if n.strip()]
+    limpo = RE_LEMBRAR.sub("", texto)
+    limpo = re.sub(r"\n{3,}", "\n\n", limpo).strip()
+    return limpo, notas
+
+
+def registrar_troca(cid, uid, nome, pergunta, resposta, notas) -> None:
+    hist = memoria["canais"].setdefault(cid, [])
+    hist.append({"role": "user", "content": f"{nome}: {pergunta}"[:1500]})
+    hist.append({"role": "assistant", "content": resposta[:3000]})
+    del hist[:-HISTORICO_MAX]
+
+    if notas:
+        usuario = memoria["usuarios"].setdefault(uid, {"nome": nome, "notas": []})
+        usuario["nome"] = nome
+        existentes = {n.lower() for n in usuario["notas"]}
+        for nota in notas:
+            if nota.lower() not in existentes:
+                usuario["notas"].append(nota)
+                existentes.add(nota.lower())
+        del usuario["notas"][:-NOTAS_MAX]
+
+    salvar_memoria()
+
+
+# ---------- IA (Gemini) ----------
+
+def para_gemini(mensagens: list):
+    """Converte as mensagens para o formato do Gemini: (instrução do sistema, conteúdos)."""
+    sistema = "\n\n".join(m["content"] for m in mensagens if m["role"] == "system")
+    conteudos = []
+    for m in mensagens:
+        if m["role"] == "system":
+            continue
+        papel = "model" if m["role"] == "assistant" else "user"
+        if conteudos and conteudos[-1]["role"] == papel:
+            conteudos[-1]["parts"][0]["text"] += "\n\n" + m["content"]
+        else:
+            conteudos.append({"role": papel, "parts": [{"text": m["content"]}]})
+    return sistema, conteudos
+
+
+def extrair_texto(dados: dict) -> str:
+    candidatos = dados.get("candidates") or []
+    if not candidatos:
+        return ""
+    partes = (candidatos[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in partes if not p.get("thought")).strip()
+
+
+def gerar_resposta(mensagens: list):
+    """Devolve (texto, ok). ok=False quando o texto é uma mensagem de erro."""
+    if not GEMINI_API_KEY:
+        print("Falta a variável GEMINI_API_KEY na aba Ambiente.", flush=True)
+        return "A chave do Gemini não está configurada na hospedagem.", False
+
+    sistema, conteudos = para_gemini(mensagens)
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
     resp = requests.post(
         url,
         headers={
-            "x-goog-api-key": api_key,
+            "x-goog-api-key": GEMINI_API_KEY,
             "Content-Type": "application/json",
         },
         json={
-            "system_instruction": {"parts": [{"text": INSTRUCAO}]},
-            "contents": [{"parts": [{"text": pergunta}]}],
+            "systemInstruction": {"parts": [{"text": sistema}]},
+            "contents": conteudos,
         },
-        timeout=60,
+        timeout=90,
     )
 
+    if resp.status_code == 429:
+        print("Limite do Gemini atingido:", resp.text[:300], flush=True)
+        return "Estou sem fôlego agora (limite da API do Gemini). Tente de novo daqui a pouco.", False
+
     if resp.status_code != 200:
-        print("Erro Gemini:", resp.status_code, resp.text[:500], flush=True)
-        return f"Erro do Gemini ({resp.status_code}). Veja o Console."
+        print("Erro do Gemini:", resp.status_code, resp.text[:500], flush=True)
+        return f"Erro do Gemini ({resp.status_code}). Veja o Console da hospedagem.", False
 
     try:
-        data = resp.json()
-        parts = data["candidates"][0]["content"]["parts"]
-        texto = "".join(p.get("text", "") for p in parts).strip()
-        return texto or "Sem resposta."
-    except (KeyError, IndexError, ValueError, TypeError):
-        print("Resposta inesperada Gemini:", resp.text[:500], flush=True)
-        return "O Gemini devolveu uma resposta inesperada."
+        texto = extrair_texto(resp.json())
+    except ValueError:
+        texto = ""
+
+    if not texto:
+        print("Gemini sem texto:", resp.text[:500], flush=True)
+        return "O Gemini não devolveu resposta para essa mensagem. Tente reformular.", False
+
+    return texto, True
+
+
+# ---------- Discord ----------
+
+def dividir(texto: str, limite: int = 1900) -> list:
+    """Quebra o texto em pedaços de até `limite` caracteres, de preferência nos parágrafos."""
+    partes = []
+    texto = texto.strip()
+    while len(texto) > limite:
+        corte = texto.rfind("\n", 0, limite)
+        if corte < limite // 2:
+            corte = texto.rfind(" ", 0, limite)
+        if corte < limite // 2:
+            corte = limite
+        partes.append(texto[:corte].rstrip())
+        texto = texto[corte:].lstrip()
+    if texto:
+        partes.append(texto)
+    return partes
+
+
+async def enviar(message: discord.Message, texto: str) -> None:
+    partes = dividir(texto) or ["Sem resposta."]
+    await message.reply(partes[0])
+    for parte in partes[1:]:
+        await message.channel.send(parte)
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+client = discord.Client(
+    intents=intents,
+    allowed_mentions=discord.AllowedMentions(
+        everyone=False, roles=False, users=False, replied_user=True
+    ),
+)
 
 
 @client.event
@@ -64,22 +242,68 @@ async def on_message(message: discord.Message):
 
     partes = message.content.split(maxsplit=1)
     if not partes or partes[0].lower() != COMANDO:
+        return  # ignora tudo que não começa com !kent
+
+    pergunta = partes[1].strip() if len(partes) > 1 else ""
+    if not pergunta:
+        await message.reply(f"Use assim: {COMANDO} sua pergunta (ou {COMANDO} commands para ver os comandos)")
         return
 
-    pergunta = partes[1] if len(partes) > 1 else ""
-    if not pergunta:
-        await message.reply(f"Use assim: {COMANDO} sua pergunta")
+    cid = str(message.channel.id)
+    uid = str(message.author.id)
+    nome = message.author.display_name
+    comando = pergunta.lower().strip(" .!?")
+
+    # Lista de comandos
+    if comando in ("commands", "comandos", "ajuda", "help"):
+        await enviar(message, AJUDA)
         return
+
+    # Comandos de memória
+    if comando in ("memoria", "memória"):
+        notas = notas_do_usuario(uid)
+        if notas:
+            lista = "\n".join(f"- {n}" for n in notas)
+            await enviar(message, f"Isso é o que eu guardei sobre você:\n{lista}")
+        else:
+            await enviar(message, "Ainda não guardei nada sobre você.")
+        return
+
+    if comando in ("esquecer", "esqueça", "esqueca"):
+        memoria["usuarios"].pop(uid, None)
+        salvar_memoria()
+        await enviar(message, "Pronto, apaguei tudo que eu tinha guardado sobre você.")
+        return
+
+    if comando == "limpar":
+        memoria["canais"].pop(cid, None)
+        salvar_memoria()
+        await enviar(message, "Certo, esqueci a conversa deste canal. Podemos recomeçar.")
+        return
+
+    # Conversa normal
+    mensagens = montar_mensagens(cid, uid, nome, pergunta)
 
     async with message.channel.typing():
         try:
-            resposta = await asyncio.to_thread(gerar_resposta, pergunta)
+            bruto, ok = await asyncio.to_thread(gerar_resposta, mensagens)
         except Exception as erro:
-            print("Erro ao falar com o Gemini:", repr(erro), flush=True)
-            resposta = "Deu um erro ao falar com o Gemini. Tente de novo."
+            print("Erro ao falar com a IA:", repr(erro), flush=True)
+            await message.reply("Deu um erro ao falar com a IA. Tente de novo.")
+            return
 
-    for i in range(0, len(resposta), 2000):
-        await message.reply(resposta[i : i + 2000])
+    if not ok:
+        await message.reply(bruto)
+        return
+
+    resposta, notas = separar_notas(bruto)
+    if not resposta:
+        resposta = "Sem resposta."
+    registrar_troca(cid, uid, nome, pergunta, resposta, notas)
+
+    await enviar(message, resposta)
 
 
-client.run(TOKEN)
+if __name__ == "__main__":
+    client.run(TOKEN)
+    
