@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import time
 
 import discord
 import requests
@@ -10,7 +11,7 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 
 # API do Gemini (a chave fica na aba Ambiente da hospedagem, nunca no código)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 COMANDO = "!kent"
 
@@ -54,6 +55,7 @@ AJUDA = (
 )
 
 RE_LEMBRAR = re.compile(r"\[\[\s*LEMBRAR\s*:\s*(.+?)\s*\]\]", re.IGNORECASE | re.DOTALL)
+STATUS_RETRY = {429, 500, 502, 503, 504}
 
 
 # ---------- memória ----------
@@ -152,46 +154,78 @@ def extrair_texto(dados: dict) -> str:
 
 def gerar_resposta(mensagens: list):
     """Devolve (texto, ok). ok=False quando o texto é uma mensagem de erro."""
-    if not GEMINI_API_KEY:
+    api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)
+    modelo = os.environ.get("GEMINI_MODEL", GEMINI_MODEL)
+
+    if not api_key:
         print("Falta a variável GEMINI_API_KEY na aba Ambiente.", flush=True)
         return "A chave do Gemini não está configurada na hospedagem.", False
 
     sistema, conteudos = para_gemini(mensagens)
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
+        f"{modelo}:generateContent"
     )
-    resp = requests.post(
-        url,
-        headers={
-            "x-goog-api-key": GEMINI_API_KEY,
-            "Content-Type": "application/json",
-        },
-        json={
-            "systemInstruction": {"parts": [{"text": sistema}]},
-            "contents": conteudos,
-        },
-        timeout=90,
-    )
+    payload = {
+        "systemInstruction": {"parts": [{"text": sistema}]},
+        "contents": conteudos,
+    }
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
 
-    if resp.status_code == 429:
-        print("Limite do Gemini atingido:", resp.text[:300], flush=True)
+    esperas = [2, 4, 8]
+    ultimo_erro_status = None
+    ultimo_erro_texto = ""
+
+    for tentativa, espera in enumerate(esperas, start=1):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=(10, 60))
+        except requests.exceptions.Timeout as erro:
+            print(f"Timeout do Gemini (tentativa {tentativa}): {erro!r}", flush=True)
+            if tentativa < len(esperas):
+                time.sleep(espera)
+                continue
+            return "O Gemini demorou demais para responder. Tente de novo em instantes.", False
+        except requests.RequestException as erro:
+            print(f"Erro de rede ao falar com o Gemini (tentativa {tentativa}): {erro!r}", flush=True)
+            if tentativa < len(esperas):
+                time.sleep(espera)
+                continue
+            return "Deu um erro de conexão ao falar com o Gemini. Tente de novo.", False
+
+        if resp.status_code == 200:
+            try:
+                texto = extrair_texto(resp.json())
+            except ValueError:
+                texto = ""
+
+            if not texto:
+                print("Gemini sem texto:", resp.text[:500], flush=True)
+                return "O Gemini não devolveu resposta para essa mensagem. Tente reformular.", False
+
+            return texto, True
+
+        ultimo_erro_status = resp.status_code
+        ultimo_erro_texto = resp.text[:500]
+
+        if resp.status_code in STATUS_RETRY and tentativa < len(esperas):
+            print(
+                f"Gemini {resp.status_code} (tentativa {tentativa}), tentando de novo em {espera}s...",
+                flush=True,
+            )
+            time.sleep(espera)
+            continue
+
+        break
+
+    if ultimo_erro_status == 429:
+        print("Limite do Gemini atingido:", ultimo_erro_texto, flush=True)
         return "Estou sem fôlego agora (limite da API do Gemini). Tente de novo daqui a pouco.", False
 
-    if resp.status_code != 200:
-        print("Erro do Gemini:", resp.status_code, resp.text[:500], flush=True)
-        return f"Erro do Gemini ({resp.status_code}). Veja o Console da hospedagem.", False
-
-    try:
-        texto = extrair_texto(resp.json())
-    except ValueError:
-        texto = ""
-
-    if not texto:
-        print("Gemini sem texto:", resp.text[:500], flush=True)
-        return "O Gemini não devolveu resposta para essa mensagem. Tente reformular.", False
-
-    return texto, True
+    print("Erro do Gemini:", ultimo_erro_status, ultimo_erro_texto, flush=True)
+    return f"Erro do Gemini ({ultimo_erro_status}). Veja o Console da hospedagem.", False
 
 
 # ---------- Discord ----------
