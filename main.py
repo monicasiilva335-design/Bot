@@ -12,6 +12,13 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 # API do Gemini (a chave fica na aba Ambiente da hospedagem, nunca no código)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_BUSCA_WEB = os.environ.get("GEMINI_BUSCA_WEB", "1").strip().lower() in {
+    "1",
+    "true",
+    "sim",
+    "yes",
+    "on",
+}
 
 COMANDO = "!kent"
 
@@ -38,6 +45,7 @@ Regras de conversa:
 - Dê respostas desenvolvidas: em geral de 2 a 4 parágrafos curtos, com detalhes e exemplos úteis. Se a mensagem for só um comentário rápido ou uma brincadeira, responda curto (1 ou 2 frases).
 - As mensagens chegam no formato "Nome: texto", e várias pessoas podem falar no mesmo canal. Use o nome da pessoa de forma natural, sem exagerar.
 - Se perguntarem, seja honesto: você é uma IA (um bot) com um jeito de falar inspirado no Clark Kent. Não invente fatos; se não souber, diga.
+- Quando usar dados de pesquisa na web, seja direto sobre o que encontrou e evite inventar links.
 - Use a formatação do Discord (como **negrito**) com moderação. Evite tabelas.
 
 Memória:
@@ -48,6 +56,7 @@ Memória:
 AJUDA = (
     "**Comandos do C.K Bot**\n"
     f"`{COMANDO} sua mensagem` — conversa comigo\n"
+    f"`{COMANDO} search sua pesquisa` — pesquisa na web e responde\n"
     f"`{COMANDO} commands` — mostra esta lista\n"
     f"`{COMANDO} memoria` — mostra o que eu guardei sobre você\n"
     f"`{COMANDO} esquecer` — apaga o que eu sei sobre você\n"
@@ -88,16 +97,23 @@ def notas_do_usuario(uid: str) -> list:
     return memoria["usuarios"].get(uid, {}).get("notas", [])
 
 
-def montar_mensagens(cid: str, uid: str, nome: str, pergunta: str) -> list:
+def montar_mensagens(cid: str, uid: str, nome: str, pergunta: str, usar_busca: bool = False) -> list:
     sistema = PERSONA
+    if usar_busca:
+        sistema += (
+            "\n\nPesquisa na web:\n"
+            "- A pessoa pediu explicitamente uma busca na web. Use os resultados da pesquisa "
+            "para responder com precisão e atualidade."
+        )
     notas = notas_do_usuario(uid)
     if notas:
         sistema += f"\n\nO que você já sabe sobre {nome}:\n" + "\n".join(f"- {n}" for n in notas)
     historico = memoria["canais"].get(cid, [])[-HISTORICO_MAX:]
+    conteudo_usuario = f"{nome}: [pesquisa na web] {pergunta}" if usar_busca else f"{nome}: {pergunta}"
     return [
         {"role": "system", "content": sistema},
         *historico,
-        {"role": "user", "content": f"{nome}: {pergunta}"},
+        {"role": "user", "content": conteudo_usuario},
     ]
 
 
@@ -144,15 +160,30 @@ def para_gemini(mensagens: list):
     return sistema, conteudos
 
 
-def extrair_texto(dados: dict) -> str:
+def extrair_texto_e_fontes(dados: dict):
     candidatos = dados.get("candidates") or []
     if not candidatos:
-        return ""
-    partes = (candidatos[0].get("content") or {}).get("parts") or []
-    return "".join(p.get("text", "") for p in partes if not p.get("thought")).strip()
+        return "", []
+
+    candidato = candidatos[0]
+    partes = (candidato.get("content") or {}).get("parts") or []
+    texto = "".join(p.get("text", "") for p in partes if not p.get("thought")).strip()
+
+    fontes = []
+    vistas = set()
+    metadata = candidato.get("groundingMetadata") or {}
+    for chunk in metadata.get("groundingChunks") or []:
+        web = chunk.get("web") or {}
+        uri = (web.get("uri") or "").strip()
+        titulo = (web.get("title") or uri).strip()
+        if uri and uri not in vistas:
+            vistas.add(uri)
+            fontes.append((titulo[:80], uri))
+
+    return texto, fontes[:3]
 
 
-def gerar_resposta(mensagens: list):
+def gerar_resposta(mensagens: list, usar_busca: bool = False):
     """Devolve (texto, ok). ok=False quando o texto é uma mensagem de erro."""
     api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY)
     modelo = os.environ.get("GEMINI_MODEL", GEMINI_MODEL)
@@ -170,6 +201,9 @@ def gerar_resposta(mensagens: list):
         "systemInstruction": {"parts": [{"text": sistema}]},
         "contents": conteudos,
     }
+    if usar_busca:
+        payload["tools"] = [{"google_search": {}}]
+
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
@@ -197,18 +231,29 @@ def gerar_resposta(mensagens: list):
 
         if resp.status_code == 200:
             try:
-                texto = extrair_texto(resp.json())
+                texto, fontes = extrair_texto_e_fontes(resp.json())
             except ValueError:
-                texto = ""
+                texto, fontes = "", []
 
             if not texto:
                 print("Gemini sem texto:", resp.text[:500], flush=True)
                 return "O Gemini não devolveu resposta para essa mensagem. Tente reformular.", False
 
+            if usar_busca and fontes:
+                linhas_fontes = "\n".join(f"- [{titulo}](<{uri}>)" for titulo, uri in fontes)
+                texto = f"{texto}\n\n-# Fontes:\n{linhas_fontes}"
+
             return texto, True
 
         ultimo_erro_status = resp.status_code
         ultimo_erro_texto = resp.text[:500]
+
+        if usar_busca and resp.status_code == 400 and tentativa == 1:
+            print(
+                f"Modelo {modelo} rejeitou google_search (400); tentando sem busca: {ultimo_erro_texto}",
+                flush=True,
+            )
+            return gerar_resposta(mensagens, usar_busca=False)
 
         if resp.status_code in STATUS_RETRY and tentativa < len(esperas):
             print(
@@ -315,12 +360,26 @@ async def on_message(message: discord.Message):
         await enviar(message, "Certo, esqueci a conversa deste canal. Podemos recomeçar.")
         return
 
-    # Conversa normal
-    mensagens = montar_mensagens(cid, uid, nome, pergunta)
+    # Busca explícita na web: !kent search <consulta>
+    usar_busca = False
+    sub_partes = pergunta.split(maxsplit=1)
+    if sub_partes[0].lower() == "search":
+        consulta = sub_partes[1].strip() if len(sub_partes) > 1 else ""
+        if not consulta:
+            await message.reply(f"Use assim: {COMANDO} search o que você quer pesquisar")
+            return
+        if not GEMINI_BUSCA_WEB:
+            await message.reply("A busca na web está desativada na configuração deste bot.")
+            return
+        pergunta = consulta
+        usar_busca = True
+
+    # Conversa normal (ou pesquisa explícita)
+    mensagens = montar_mensagens(cid, uid, nome, pergunta, usar_busca=usar_busca)
 
     async with message.channel.typing():
         try:
-            bruto, ok = await asyncio.to_thread(gerar_resposta, mensagens)
+            bruto, ok = await asyncio.to_thread(gerar_resposta, mensagens, usar_busca)
         except Exception as erro:
             print("Erro ao falar com a IA:", repr(erro), flush=True)
             await message.reply("Deu um erro ao falar com a IA. Tente de novo.")
@@ -340,4 +399,3 @@ async def on_message(message: discord.Message):
 
 if __name__ == "__main__":
     client.run(TOKEN)
-    
