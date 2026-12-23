@@ -46,7 +46,7 @@ if not TOKEN:
 # Gemini: chave e modelo ficam na aba Ambiente da hospedagem
 # Gratuitos recomendados: "gemini-3.5-flash-lite" (rápido/leve) ou "gemini-3.8-flash" (mais capaz)
 GEMINI_API_KEY = env_str("GEMINI_API_KEY")
-GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-3.8-flash").removeprefix("models/")
+GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-2.5-flash").removeprefix("models/")
 GEMINI_MAX_TOKENS = env_int("GEMINI_MAX_TOKENS", 1024, 128)
 # Esforço de "pensamento" dos modelos 3.x: minimal, low, medium ou high ("off" desliga).
 GEMINI_THINKING = env_str("GEMINI_THINKING", "low").lower()
@@ -125,7 +125,8 @@ RE_SENSIVEL = re.compile(
     re.IGNORECASE,
 )
 
-TEMPORARIOS = {408, 500, 502, 503, 504}
+TEMPORARIOS = {408, 429, 500, 502, 503, 504}
+HTTP = requests.Session()
 COMANDOS_SIMPLES = {"commands", "comandos", "ajuda", "help", "memoria", "memória", "limpar"}
 
 FUSO_BR = timezone(timedelta(hours=-3))  # Brasília (sem horário de verão)
@@ -402,7 +403,7 @@ def montar_fontes(resposta: str, resultados: list[dict]) -> str:
 
 
 def buscar_tavily(consulta: str) -> list[dict]:
-    resp = requests.post(
+    resp = HTTP.post(
         "https://api.tavily.com/search",
         headers={"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json"},
         json={"query": consulta, "max_results": BUSCA_RESULTADOS, "search_depth": "basic"},
@@ -428,7 +429,7 @@ def buscar_ddg(consulta: str) -> list[dict]:
 
 
 def buscar_wikipedia(consulta: str) -> list[dict]:
-    resp = requests.get(
+    resp = HTTP.get(
         "https://pt.wikipedia.org/w/api.php",
         params={
             "action": "query", "list": "search", "srsearch": consulta,
@@ -498,7 +499,7 @@ async def buscar_na_web(consulta: str) -> tuple[list[dict], str]:
             for antiga in sorted(cache_busca, key=lambda k: cache_busca[k][0])[:50]:
                 del cache_busca[antiga]
     return resultados, ""
-    # ---------- IA (Gemini) ----------
+# ---------- IA (Gemini) ----------
 
 def para_gemini(mensagens: list[dict]) -> tuple[str, list[dict]]:
     sistema = "\n\n".join(m["content"] for m in mensagens if m["role"] == "system")
@@ -528,11 +529,11 @@ def extrair_resposta(dados: dict) -> tuple[str, str, str]:
 
 
 def _chamar_gemini(url: str, headers: dict, payload: dict):
-    pausas = [2, 4]
+    pausas = [3, 7, 15]
     status, detalhe = 0, ""
     for tentativa in range(len(pausas) + 1):
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=(10, 45))
+            resp = HTTP.post(url, headers=headers, json=payload, timeout=(10, 90))
             status = resp.status_code
             if status == 200:
                 try:
@@ -540,26 +541,30 @@ def _chamar_gemini(url: str, headers: dict, payload: dict):
                 except ValueError:
                     return None, 502, "JSON inválido"
             detalhe = resp.text[:2000]
+            retry_after = resp.headers.get("Retry-After", "")
         except requests.exceptions.Timeout:
-            status, detalhe = 408, "Timeout"
+            status, detalhe, retry_after = 408, "Timeout", ""
         except requests.RequestException as erro:
-            status, detalhe = 503, f"Erro de rede: {erro!r}"
+            status, detalhe, retry_after = 503, f"Erro de rede: {erro!r}", ""
 
         if status not in TEMPORARIOS or tentativa == len(pausas):
             break
-        print(f"Gemini {status} (tentativa {tentativa + 1}); nova tentativa em {pausas[tentativa]}s...", flush=True)
-        time.sleep(pausas[tentativa])
+        espera = pausas[tentativa]
+        if status == 429 and retry_after.isdigit():
+            espera = min(30, max(espera, int(retry_after)))
+        print(f"Gemini {status} (tentativa {tentativa + 1}); nova tentativa em {espera}s...", flush=True)
+        time.sleep(espera)
     return None, status, detalhe
 
 
 def erro_para_usuario(status: int, detalhe: str) -> str:
     if status == 429:
-        if "PerDay" in detalhe or "per day" in detalhe.lower():
+        if "PerDay" in detalhe or "per day" in detalhe.lower() or "daily" in detalhe.lower():
             return (
                 "A cota **diária** do Gemini acabou (429). "
                 "Ela zera por volta das 4h–5h da manhã (horário de Brasília)."
             )
-        return "Cota do Gemini estourada no momento (429). Espere um minutinho e tente de novo."
+        return "Limite de requisições do Gemini atingido (429). Espere alguns segundos e tente de novo."
     if status == 408:
         return "O Gemini demorou demais para responder. Tente de novo."
     if status == 404:
@@ -584,8 +589,13 @@ def gerar_resposta(mensagens: list[dict]) -> tuple[str, bool, bool]:
 
     def montar_payload(com_pensamento: bool) -> dict:
         config = {"maxOutputTokens": GEMINI_MAX_TOKENS}
-        if com_pensamento and GEMINI_THINKING != "off" and GEMINI_MODEL.startswith("gemini-3"):
-            config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
+        if com_pensamento and GEMINI_THINKING != "off":
+            if GEMINI_MODEL.startswith("gemini-3"):
+                config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
+            elif GEMINI_MODEL.startswith("gemini-2.5"):
+                orcamentos = {"minimal": 0, "low": 512, "medium": 2048, "high": 8192}
+                if GEMINI_THINKING in orcamentos:
+                    config["thinkingConfig"] = {"thinkingBudget": orcamentos[GEMINI_THINKING]}
         return {
             "systemInstruction": {"parts": [{"text": sistema}]},
             "contents": conteudos,
@@ -872,4 +882,3 @@ async def on_message(message: discord.Message):
 
 if __name__ == "__main__":
     client.run(TOKEN)
-
