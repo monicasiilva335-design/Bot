@@ -7,6 +7,7 @@ import os
 import re
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlparse
 
@@ -63,7 +64,7 @@ PERGUNTA_MAX = 1500
 # Busca na web (Tavily + fallback gratuito DDGS/Wikipédia)
 TAVILY_API_KEY = env_str("TAVILY_API_KEY")
 BUSCA_RESULTADOS = env_int("BUSCA_RESULTADOS", 5, 1)
-BUSCA_MAX_DIA = env_int("BUSCA_MAX_DIA", 60)  # 0 = sem limite
+BUSCA_MAX_DIA = env_int("BUSCA_MAX_DIA", 60)
 BUSCA_CACHE_MIN = env_int("BUSCA_CACHE_MIN", 30)
 
 # Opcional: IDs dos canais onde o bot pode responder (separados por vírgula). Vazio = todos.
@@ -136,6 +137,7 @@ DIAS_SEMANA = [
 
 ultimo_uso: dict[tuple[str, str], float] = {}
 trancas_usuario: dict[str, asyncio.Lock] = {}
+mensagens_processadas: set[int] = set()
 cache_busca: dict[str, tuple[float, list[dict]]] = {}
 uso_busca = {"dia": "", "n": 0}
 _semaforo: asyncio.Semaphore | None = None
@@ -541,32 +543,48 @@ def extrair_resposta(dados: dict) -> tuple[str, str, str]:
     return texto, candidato.get("finishReason", ""), bloqueio
 
 
-def _chamar_gemini(url: str, headers: dict, payload: dict):
-    pausas = [2, 5, 10]
+def _chamar_gemini(
+    url: str, headers: dict, payload: dict,
+    request_id: str = "-", modelo: str = "modelo",
+    max_tentativas: int = 1,
+):
+    """Chamada síncrona executada via asyncio.to_thread; retries curtos e limitados."""
     status, detalhe = 0, ""
-    for tentativa in range(len(pausas) + 1):
+    max_tentativas = max(1, min(max_tentativas, 2))
+
+    for tentativa in range(1, max_tentativas + 1):
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=(10, 60))
+            resp = requests.post(
+                url, headers=headers, json=payload,
+                timeout=(5, 18),
+            )
             status = resp.status_code
             if status == 200:
                 try:
                     return resp.json(), 200, ""
                 except ValueError:
                     return None, 502, "JSON inválido"
-            detalhe = resp.text[:2000]
+            detalhe = resp.text[:1200]
             retry_after = resp.headers.get("Retry-After", "")
         except requests.exceptions.Timeout:
             status, detalhe, retry_after = 408, "Timeout", ""
         except requests.RequestException as erro:
             status, detalhe, retry_after = 503, f"Erro de rede: {erro!r}", ""
 
-        if status not in TEMPORARIOS or tentativa == len(pausas):
+        if status not in TEMPORARIOS or tentativa >= max_tentativas:
             break
-        espera = pausas[tentativa]
+
+        # 408/503 devem ceder rapidamente ao fallback; não dormir em backoff longo.
+        espera = 1
         if status == 429 and retry_after.isdigit():
-            espera = min(20, max(espera, int(retry_after)))
-        print(f"Gemini {status} (tentativa {tentativa + 1}); nova tentativa em {espera}s...", flush=True)
+            espera = min(5, max(1, int(retry_after)))
+        print(
+            f"[{request_id}] Gemini {modelo} {status} "
+            f"(tentativa {tentativa}/{max_tentativas}); retry em {espera}s.",
+            flush=True,
+        )
         time.sleep(espera)
+
     return None, status, detalhe
 
 
@@ -592,11 +610,43 @@ def erro_para_usuario(status: int, detalhe: str, modelo: str) -> str:
     return f"Erro do Gemini ({status}). Os detalhes estão no Console."
 
 
-def _montar_payload(sistema: str, conteudos: list[dict], modelo: str, com_pensamento: bool) -> dict:
-    config = {"maxOutputTokens": GEMINI_MAX_TOKENS}
+def _montar_payload(
+    sistema: str, conteudos: list[dict], modelo: str,
+    com_pensamento: bool, compacto: bool = False,
+) -> dict:
+    if compacto:
+        # Fallback: mantém a pergunta atual e contexto recente, sem reenviar
+        # todo o histórico/notas/resultados em caso de instabilidade.
+        sistema = sistema[:5000]
+        conteudos = conteudos[-6:]
+        reduzidos = []
+        total = 0
+        for item in conteudos:
+            partes = item.get("parts") or []
+            texto = str(partes[0].get("text", "")) if partes else ""
+            texto = texto[-2200:]
+            restante = 9000 - total
+            if restante <= 0:
+                break
+            if len(texto) > restante:
+                texto = texto[-restante:]
+            if texto:
+                reduzidos.append({
+                    "role": item.get("role", "user"),
+                    "parts": [{"text": texto}],
+                })
+                total += len(texto)
+        while reduzidos and reduzidos[0]["role"] == "model":
+            reduzidos.pop(0)
+        conteudos = reduzidos
+        max_tokens = min(GEMINI_MAX_TOKENS, 768)
+    else:
+        max_tokens = GEMINI_MAX_TOKENS
+
+    config = {"maxOutputTokens": max_tokens}
     nivel = normalizar_thinking_38(GEMINI_THINKING)
     if com_pensamento and nivel != "off":
-        if modelo.startswith("gemini-3.8") or modelo.startswith("gemini-3"):
+        if modelo.startswith(("gemini-3.8", "gemini-3")):
             config["thinkingConfig"] = {"thinkingLevel": nivel.upper()}
         elif modelo.startswith("gemini-2.5"):
             orcamentos = {"low": 512, "medium": 2048, "high": 8192}
@@ -612,6 +662,7 @@ def gerar_resposta(mensagens: list[dict]) -> tuple[str, bool, bool]:
     if not GEMINI_API_KEY:
         return "A chave `GEMINI_API_KEY` não está configurada no Bot Hosting.", False, False
 
+    request_id = uuid.uuid4().hex[:8]
     sistema, conteudos = para_gemini(mensagens)
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
 
@@ -623,36 +674,50 @@ def gerar_resposta(mensagens: list[dict]) -> tuple[str, bool, bool]:
 
     for idx, modelo in enumerate(modelos):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
-        dados, status, detalhe = _chamar_gemini(
-            url, headers, _montar_payload(sistema, conteudos, modelo, True)
+        # O primário não fica preso em backoff: 408/503 levam ao fallback.
+        # O fallback recebe no máximo uma repetição curta.
+        max_tentativas = 1 if idx == 0 else 2
+        compacto = idx > 0
+        payload = _montar_payload(
+            sistema, conteudos, modelo, True, compacto=compacto
         )
+        dados, status, detalhe = _chamar_gemini(
+            url, headers, payload, request_id, modelo, max_tentativas
+        )
+
         if dados is None and status == 400 and normalizar_thinking_38(GEMINI_THINKING) != "off":
-            print(f"Modelo {modelo} recusou thinkingConfig; tentando sem ele.", flush=True)
+            print(f"[{request_id}] {modelo} recusou thinkingConfig; tentando sem pensamento.", flush=True)
+            payload = _montar_payload(
+                sistema, conteudos, modelo, False, compacto=compacto
+            )
             dados, status, detalhe = _chamar_gemini(
-                url, headers, _montar_payload(sistema, conteudos, modelo, False)
+                url, headers, payload, request_id, modelo, 1
             )
 
         if dados is not None:
             texto, fim, bloqueio = extrair_resposta(dados)
             if bloqueio:
-                print("Pedido bloqueado pelo Gemini:", bloqueio, flush=True)
+                print(f"[{request_id}] Pedido bloqueado pelo Gemini: {bloqueio}", flush=True)
                 return "O Gemini bloqueou esse pedido por segurança. Tente reformular.", False, False
             if not texto:
-                print("Resposta sem texto. finishReason:", fim, flush=True)
+                print(f"[{request_id}] Resposta sem texto. finishReason: {fim}", flush=True)
                 if fim == "MAX_TOKENS":
                     return (
                         "A resposta acabou no limite de tokens antes de sair texto. "
-                        "Aumente `GEMINI_MAX_TOKENS` ou baixe o `GEMINI_THINKING`."
+                        "Aumente `GEMINI_MAX_TOKENS` ou baixe `GEMINI_THINKING`."
                     ), False, False
                 return "O Gemini não devolveu texto para essa mensagem.", False, False
             if fim == "MAX_TOKENS":
-                print("Aviso: resposta cortada pelo GEMINI_MAX_TOKENS.", flush=True)
+                print(f"[{request_id}] Aviso: resposta cortada pelo GEMINI_MAX_TOKENS.", flush=True)
+            print(f"[{request_id}] Resposta gerada por {modelo}.", flush=True)
             return texto, True, fim == "MAX_TOKENS"
 
         ultimo_status, ultimo_detalhe, ultimo_modelo = status, detalhe, modelo
-        print(f"Erro do Gemini em {modelo} ({status}): {detalhe}", flush=True)
-        if idx + 1 < len(modelos) and (status == 404 or status >= 500 or status == 429):
-            print(f"Tentando fallback em {modelos[idx + 1]}...", flush=True)
+        print(f"[{request_id}] Erro do Gemini em {modelo} ({status}): {detalhe}", flush=True)
+
+        # Fallback em falhas transitórias, indisponibilidade ou modelo inexistente.
+        if idx + 1 < len(modelos) and status in (408, 429, 404, 500, 502, 503, 504):
+            print(f"[{request_id}] Acionando fallback: {modelos[idx + 1]}.", flush=True)
             continue
         break
 
@@ -800,6 +865,15 @@ async def processar(message: discord.Message) -> None:
     if message.author.bot:
         return
 
+    # Idempotência: evita processar duas vezes o mesmo evento/mensagem.
+    mid = message.id
+    if mid in mensagens_processadas:
+        return
+    mensagens_processadas.add(mid)
+    if len(mensagens_processadas) > 5000:
+        mensagens_processadas.clear()
+        mensagens_processadas.add(mid)
+
     partes = message.content.split(maxsplit=1)
     if not partes or partes[0].lower() != COMANDO:
         return
@@ -909,7 +983,15 @@ async def on_message(message: discord.Message):
     except Exception as erro:
         print("Erro inesperado ao processar a mensagem:", repr(erro), flush=True)
         traceback.print_exc()
+        try:
+            await responder(
+                message,
+                "Ocorreu um erro interno ao processar seu pedido. "
+                "O bot continua online; tente novamente em alguns instantes."
+            )
+        except Exception as envio_erro:
+            print("Também não consegui enviar a mensagem de erro:", repr(envio_erro), flush=True)
 
 
 if __name__ == "__main__":
-    client.run(TOKEN)
+    client.run(TOKEN)        
