@@ -1,4 +1,4 @@
-"""C.K Bot: bot de Discord com Gemini, memória em JSON e busca na web gratuita."""
+"""C.K Bot: bot de Discord com Gemini 3.8 Flash, memória em JSON e busca na web."""
 import asyncio
 import html
 import json
@@ -43,13 +43,13 @@ TOKEN = env_str("DISCORD_TOKEN")
 if not TOKEN:
     raise SystemExit("Faltou a variável DISCORD_TOKEN (aba Ambiente da hospedagem).")
 
-# Gemini: chave e modelo ficam na aba Ambiente da hospedagem
-# Gratuitos recomendados: "gemini-3.5-flash-lite" (rápido/leve) ou "gemini-3.8-flash" (mais capaz)
+# Gemini 3.8 Flash: chave e modelos ficam na aba Ambiente da hospedagem
 GEMINI_API_KEY = env_str("GEMINI_API_KEY")
-GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-2.5-flash").removeprefix("models/")
+GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-3.8-flash").removeprefix("models/")
+GEMINI_FALLBACK_MODEL = env_str("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").removeprefix("models/")
 GEMINI_MAX_TOKENS = env_int("GEMINI_MAX_TOKENS", 1024, 128)
-# Esforço de "pensamento" dos modelos 3.x: minimal, low, medium ou high ("off" desliga).
-GEMINI_THINKING = env_str("GEMINI_THINKING", "low").lower()
+# Níveis válidos no 3.8 Flash: low, medium, high ou "off" (minimal é normalizado para low)
+GEMINI_THINKING = env_str("GEMINI_THINKING", "off").lower()
 
 COMANDO = "!kent"
 COOLDOWN_SEG = env_int("COOLDOWN_SEG", 4)
@@ -60,8 +60,8 @@ HISTORICO_MAX = max(2, env_int("HISTORICO_MAX", 16) // 2 * 2)
 NOTAS_MAX = env_int("NOTAS_MAX", 25, 1)
 PERGUNTA_MAX = 1500
 
-# Busca na web (serviços gratuitos / freemium)
-TAVILY_API_KEY = env_str("TAVILY_API_KEY")  # opcional: plano grátis, sem cartão
+# Busca na web (Tavily + fallback gratuito DDGS/Wikipédia)
+TAVILY_API_KEY = env_str("TAVILY_API_KEY")
 BUSCA_RESULTADOS = env_int("BUSCA_RESULTADOS", 5, 1)
 BUSCA_MAX_DIA = env_int("BUSCA_MAX_DIA", 60)  # 0 = sem limite
 BUSCA_CACHE_MIN = env_int("BUSCA_CACHE_MIN", 30)
@@ -103,7 +103,7 @@ Não invente dados atuais (preços, placares, notícias, datas). Ajude só com o
 AJUDA = (
     "**Comandos do C.K Bot**\n"
     f"`{COMANDO} mensagem` — conversa comigo\n"
-    f"`{COMANDO} busca consulta` — pesquisa na web (grátis) e responde com fontes\n"
+    f"`{COMANDO} busca consulta` — pesquisa na web e responde com fontes\n"
     f"`{COMANDO} memoria` — te mando por DM o que guardei sobre você\n"
     f"`{COMANDO} esquecer` — apaga tudo que sei sobre você (notas e conversas)\n"
     f"`{COMANDO} esquecer 3` — apaga só a nota número 3\n"
@@ -126,16 +126,14 @@ RE_SENSIVEL = re.compile(
 )
 
 TEMPORARIOS = {408, 429, 500, 502, 503, 504}
-HTTP = requests.Session()
 COMANDOS_SIMPLES = {"commands", "comandos", "ajuda", "help", "memoria", "memória", "limpar"}
 
-FUSO_BR = timezone(timedelta(hours=-3))  # Brasília (sem horário de verão)
+FUSO_BR = timezone(timedelta(hours=-3))
 DIAS_SEMANA = [
     "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
     "sexta-feira", "sábado", "domingo",
 ]
 
-# estado em memória (reinicia junto com o bot)
 ultimo_uso: dict[tuple[str, str], float] = {}
 trancas_usuario: dict[str, asyncio.Lock] = {}
 cache_busca: dict[str, tuple[float, list[dict]]] = {}
@@ -156,7 +154,6 @@ def dia_iso() -> str:
 
 
 def limpar_nome(nome: str) -> str:
-    # Remove caracteres de controle/quebras e delimitadores para evitar prompt injection via apelido
     limpo = re.sub(r"[\x00-\x1f\x7f<>]+", " ", nome or "")
     limpo = re.sub(r"\s+", " ", limpo).strip()
     return limpo[:40] or "alguém"
@@ -177,7 +174,6 @@ def lock_busca() -> asyncio.Lock:
 
 
 def segundos_de_espera(uid: str, tipo: str, cooldown: int) -> int:
-    """0 = liberado (e já marca o uso). >0 = segundos restantes."""
     if cooldown <= 0:
         return 0
     agora = time.monotonic()
@@ -239,6 +235,8 @@ memoria = carregar_memoria()
 
 def salvar_memoria() -> None:
     try:
+        pasta_arq = os.path.dirname(os.path.abspath(ARQUIVO_MEMORIA))
+        os.makedirs(pasta_arq, exist_ok=True)
         tmp = ARQUIVO_MEMORIA + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(memoria, f, ensure_ascii=False)
@@ -261,7 +259,6 @@ def nota_sensivel(nota: str) -> bool:
 
 
 def separar_notas(texto: str) -> tuple[str, list[str]]:
-    """Tira as tags [[LEMBRAR: ...]] da resposta. Devolve (texto_limpo, no máximo 1 nota)."""
     notas = []
     for bruta in RE_LEMBRAR.findall(texto):
         nota = re.sub(r"\s+", " ", bruta).strip()[:160]
@@ -353,7 +350,7 @@ def apagar_trocas_do_usuario(uid: str, nome: str) -> int:
     return removidas
 
 
-# ---------- busca na web (gratuita) ----------
+# ---------- busca na web ----------
 
 def normalizar_consulta(consulta: str) -> str:
     return re.sub(r"\s+", " ", consulta.lower()).strip()
@@ -403,7 +400,7 @@ def montar_fontes(resposta: str, resultados: list[dict]) -> str:
 
 
 def buscar_tavily(consulta: str) -> list[dict]:
-    resp = HTTP.post(
+    resp = requests.post(
         "https://api.tavily.com/search",
         headers={"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json"},
         json={"query": consulta, "max_results": BUSCA_RESULTADOS, "search_depth": "basic"},
@@ -419,7 +416,11 @@ def buscar_tavily(consulta: str) -> list[dict]:
 def buscar_ddg(consulta: str) -> list[dict]:
     if DDGS is None:
         raise RuntimeError("pacote 'ddgs' não instalado (coloque 'ddgs' no requirements.txt)")
-    brutos = DDGS(timeout=10).text(
+    try:
+        cliente = DDGS(timeout=10)
+    except TypeError:
+        cliente = DDGS()
+    brutos = cliente.text(
         consulta, region="br-pt", safesearch="moderate", max_results=BUSCA_RESULTADOS
     )
     return [
@@ -429,7 +430,7 @@ def buscar_ddg(consulta: str) -> list[dict]:
 
 
 def buscar_wikipedia(consulta: str) -> list[dict]:
-    resp = HTTP.get(
+    resp = requests.get(
         "https://pt.wikipedia.org/w/api.php",
         params={
             "action": "query", "list": "search", "srsearch": consulta,
@@ -474,7 +475,7 @@ def pesquisar(consulta: str) -> list[dict]:
 async def buscar_na_web(consulta: str) -> tuple[list[dict], str]:
     chave = normalizar_consulta(consulta)
     async with lock_busca():
-        agora = time.time()
+        agora = time.monotonic()
         guardado = cache_busca.get(chave)
         if guardado and agora - guardado[0] < BUSCA_CACHE_MIN * 60:
             return guardado[1], ""
@@ -494,12 +495,24 @@ async def buscar_na_web(consulta: str) -> tuple[list[dict], str]:
         if uso_busca["dia"] != hoje:
             uso_busca["dia"], uso_busca["n"] = hoje, 0
         uso_busca["n"] += 1
-        cache_busca[chave] = (time.time(), resultados)
+        cache_busca[chave] = (time.monotonic(), resultados)
         if len(cache_busca) > 100:
             for antiga in sorted(cache_busca, key=lambda k: cache_busca[k][0])[:50]:
                 del cache_busca[antiga]
     return resultados, ""
-# ---------- IA (Gemini) ----------
+
+# ---------- IA (Gemini 3.8 Flash) ----------
+
+def normalizar_thinking_38(valor: str) -> str:
+    v = (valor or "").strip().lower()
+    if v in ("off", "none", "disabled"):
+        return "off"
+    if v in ("minimal", "min"):
+        return "low"
+    if v in ("low", "medium", "high"):
+        return v
+    return "low"
+
 
 def para_gemini(mensagens: list[dict]) -> tuple[str, list[dict]]:
     sistema = "\n\n".join(m["content"] for m in mensagens if m["role"] == "system")
@@ -529,11 +542,11 @@ def extrair_resposta(dados: dict) -> tuple[str, str, str]:
 
 
 def _chamar_gemini(url: str, headers: dict, payload: dict):
-    pausas = [3, 7, 15]
+    pausas = [2, 5, 10]
     status, detalhe = 0, ""
     for tentativa in range(len(pausas) + 1):
         try:
-            resp = HTTP.post(url, headers=headers, json=payload, timeout=(10, 90))
+            resp = requests.post(url, headers=headers, json=payload, timeout=(10, 60))
             status = resp.status_code
             if status == 200:
                 try:
@@ -551,13 +564,13 @@ def _chamar_gemini(url: str, headers: dict, payload: dict):
             break
         espera = pausas[tentativa]
         if status == 429 and retry_after.isdigit():
-            espera = min(30, max(espera, int(retry_after)))
+            espera = min(20, max(espera, int(retry_after)))
         print(f"Gemini {status} (tentativa {tentativa + 1}); nova tentativa em {espera}s...", flush=True)
         time.sleep(espera)
     return None, status, detalhe
 
 
-def erro_para_usuario(status: int, detalhe: str) -> str:
+def erro_para_usuario(status: int, detalhe: str, modelo: str) -> str:
     if status == 429:
         if "PerDay" in detalhe or "per day" in detalhe.lower() or "daily" in detalhe.lower():
             return (
@@ -568,7 +581,7 @@ def erro_para_usuario(status: int, detalhe: str) -> str:
     if status == 408:
         return "O Gemini demorou demais para responder. Tente de novo."
     if status == 404:
-        return "O modelo do Gemini não foi encontrado. Confira a variável `GEMINI_MODEL`."
+        return f"O modelo `{modelo}` não foi encontrado (404). Confira `GEMINI_MODEL` no Bot Hosting."
     if status in (400, 401, 403):
         return (
             f"O Gemini recusou o pedido ({status}). Confira a `GEMINI_API_KEY` e o modelo; "
@@ -579,53 +592,71 @@ def erro_para_usuario(status: int, detalhe: str) -> str:
     return f"Erro do Gemini ({status}). Os detalhes estão no Console."
 
 
+def _montar_payload(sistema: str, conteudos: list[dict], modelo: str, com_pensamento: bool) -> dict:
+    config = {"maxOutputTokens": GEMINI_MAX_TOKENS}
+    nivel = normalizar_thinking_38(GEMINI_THINKING)
+    if com_pensamento and nivel != "off":
+        if modelo.startswith("gemini-3.8") or modelo.startswith("gemini-3"):
+            config["thinkingConfig"] = {"thinkingLevel": nivel.upper()}
+        elif modelo.startswith("gemini-2.5"):
+            orcamentos = {"low": 512, "medium": 2048, "high": 8192}
+            config["thinkingConfig"] = {"thinkingBudget": orcamentos[nivel]}
+    return {
+        "systemInstruction": {"parts": [{"text": sistema}]},
+        "contents": conteudos,
+        "generationConfig": config,
+    }
+
+
 def gerar_resposta(mensagens: list[dict]) -> tuple[str, bool, bool]:
     if not GEMINI_API_KEY:
-        return "A chave `GEMINI_API_KEY` não está configurada na hospedagem.", False, False
+        return "A chave `GEMINI_API_KEY` não está configurada no Bot Hosting.", False, False
 
     sistema, conteudos = para_gemini(mensagens)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
 
-    def montar_payload(com_pensamento: bool) -> dict:
-        config = {"maxOutputTokens": GEMINI_MAX_TOKENS}
-        if com_pensamento and GEMINI_THINKING != "off":
-            if GEMINI_MODEL.startswith("gemini-3"):
-                config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
-            elif GEMINI_MODEL.startswith("gemini-2.5"):
-                orcamentos = {"minimal": 0, "low": 512, "medium": 2048, "high": 8192}
-                if GEMINI_THINKING in orcamentos:
-                    config["thinkingConfig"] = {"thinkingBudget": orcamentos[GEMINI_THINKING]}
-        return {
-            "systemInstruction": {"parts": [{"text": sistema}]},
-            "contents": conteudos,
-            "generationConfig": config,
-        }
+    modelos = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        modelos.append(GEMINI_FALLBACK_MODEL)
 
-    dados, status, detalhe = _chamar_gemini(url, headers, montar_payload(True))
-    if dados is None and status == 400 and "think" in detalhe.lower():
-        print("O Gemini recusou o thinkingConfig; tentando sem ele.", flush=True)
-        dados, status, detalhe = _chamar_gemini(url, headers, montar_payload(False))
+    ultimo_status, ultimo_detalhe, ultimo_modelo = 500, "", GEMINI_MODEL
 
-    if dados is None:
-        print(f"Erro do Gemini ({status}): {detalhe}", flush=True)
-        return erro_para_usuario(status, detalhe), False, False
+    for idx, modelo in enumerate(modelos):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        dados, status, detalhe = _chamar_gemini(
+            url, headers, _montar_payload(sistema, conteudos, modelo, True)
+        )
+        if dados is None and status == 400 and normalizar_thinking_38(GEMINI_THINKING) != "off":
+            print(f"Modelo {modelo} recusou thinkingConfig; tentando sem ele.", flush=True)
+            dados, status, detalhe = _chamar_gemini(
+                url, headers, _montar_payload(sistema, conteudos, modelo, False)
+            )
 
-    texto, fim, bloqueio = extrair_resposta(dados)
-    if bloqueio:
-        print("Pedido bloqueado pelo Gemini:", bloqueio, flush=True)
-        return "O Gemini bloqueou esse pedido por segurança. Tente reformular.", False, False
-    if not texto:
-        print("Resposta sem texto. finishReason:", fim, flush=True)
-        if fim == "MAX_TOKENS":
-            return (
-                "A resposta acabou no limite de tokens antes de sair texto. "
-                "Aumente `GEMINI_MAX_TOKENS` ou baixe o `GEMINI_THINKING`."
-            ), False, False
-        return "O Gemini não devolveu texto para essa mensagem.", False, False
-    if fim == "MAX_TOKENS":
-        print("Aviso: resposta cortada pelo GEMINI_MAX_TOKENS.", flush=True)
-    return texto, True, fim == "MAX_TOKENS"
+        if dados is not None:
+            texto, fim, bloqueio = extrair_resposta(dados)
+            if bloqueio:
+                print("Pedido bloqueado pelo Gemini:", bloqueio, flush=True)
+                return "O Gemini bloqueou esse pedido por segurança. Tente reformular.", False, False
+            if not texto:
+                print("Resposta sem texto. finishReason:", fim, flush=True)
+                if fim == "MAX_TOKENS":
+                    return (
+                        "A resposta acabou no limite de tokens antes de sair texto. "
+                        "Aumente `GEMINI_MAX_TOKENS` ou baixe o `GEMINI_THINKING`."
+                    ), False, False
+                return "O Gemini não devolveu texto para essa mensagem.", False, False
+            if fim == "MAX_TOKENS":
+                print("Aviso: resposta cortada pelo GEMINI_MAX_TOKENS.", flush=True)
+            return texto, True, fim == "MAX_TOKENS"
+
+        ultimo_status, ultimo_detalhe, ultimo_modelo = status, detalhe, modelo
+        print(f"Erro do Gemini em {modelo} ({status}): {detalhe}", flush=True)
+        if idx + 1 < len(modelos) and (status == 404 or status >= 500 or status == 429):
+            print(f"Tentando fallback em {modelos[idx + 1]}...", flush=True)
+            continue
+        break
+
+    return erro_para_usuario(ultimo_status, ultimo_detalhe, ultimo_modelo), False, False
 
 
 # ---------- Discord ----------
@@ -644,7 +675,6 @@ def dividir(texto: str, limite: int = 1900) -> list[str]:
     if texto:
         partes.append(texto)
 
-    # Mantém blocos ``` abertos fechados entre partes, preservando a linguagem
     for i in range(len(partes) - 1):
         ocorrencias = list(re.finditer(r"```(\w*)", partes[i]))
         if len(ocorrencias) % 2 == 1:
@@ -700,7 +730,8 @@ client = discord.Client(
 async def on_ready():
     print(f"C.K Bot online como {client.user}", flush=True)
     print(
-        f"Modelo: {GEMINI_MODEL} | tokens: {GEMINI_MAX_TOKENS} | pensamento: {GEMINI_THINKING} "
+        f"Modelo: {GEMINI_MODEL} (fallback: {GEMINI_FALLBACK_MODEL or 'nenhum'}) "
+        f"| tokens: {GEMINI_MAX_TOKENS} | pensamento: {normalizar_thinking_38(GEMINI_THINKING)} "
         f"| histórico: {HISTORICO_MAX} | notas: {NOTAS_MAX}",
         flush=True,
     )
