@@ -45,12 +45,12 @@ TOKEN = env_str("DISCORD_TOKEN")
 if not TOKEN:
     raise SystemExit("Faltou a variável DISCORD_TOKEN (aba Ambiente da hospedagem).")
 
-# Gemini 3.8 Flash: chave e modelos ficam na aba Ambiente da hospedagem
+# Gemini: chave e modelos ficam na aba Ambiente da hospedagem
 GEMINI_API_KEY = env_str("GEMINI_API_KEY")
-GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-3.8-flash").removeprefix("models/")
-GEMINI_FALLBACK_MODEL = env_str("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").removeprefix("models/")
+GEMINI_MODEL = env_str("GEMINI_MODEL", "gemini-2.5-flash").removeprefix("models/")
+GEMINI_FALLBACK_MODEL = env_str("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite").removeprefix("models/")
 GEMINI_MAX_TOKENS = env_int("GEMINI_MAX_TOKENS", 1024, 128)
-# Níveis válidos no 3.8 Flash: low, medium, high ou "off" (minimal é normalizado para low)
+# Níveis de pensamento: low, medium, high ou "off"
 GEMINI_THINKING = env_str("GEMINI_THINKING", "off").lower()
 
 COOLDOWN_SEG = env_int("COOLDOWN_SEG", 4)
@@ -107,7 +107,7 @@ Não invente dados atuais (preços, placares, notícias, datas). Ajude só com o
 
 AJUDA = (
     "**Comandos da Nexora AI**\n"
-    "`/gemini pergunta` — conversa com a Nexora AI\n"
+    "`/nexora pergunta` — conversa com a Nexora AI\n"
     "`/buscar consulta` — pesquisa na web e responde com fontes\n"
     "`/memoria` — mostra em resposta privada as informações guardadas sobre você\n"
     "`/esquecer` — apaga suas notas e conversas guardadas\n"
@@ -293,11 +293,28 @@ def montar_mensagens(
     elif modo == "sem_busca":
         sistema += INSTRUCAO_SEM_BUSCA
 
+    chave = f"{cid}:{uid}"
+    historico_bruto = memoria["canais"].get(chave)
+    if not isinstance(historico_bruto, list):
+        legado = memoria["canais"].get(str(cid), [])
+        historico_bruto = []
+        i = 0
+        while i < len(legado):
+            item = legado[i] if isinstance(legado[i], dict) else {}
+            if item.get("role") == "user" and str(item.get("uid", "")) == str(uid):
+                conteudo = item.get("content", "")
+                if isinstance(conteudo, str):
+                    historico_bruto.append({"role": "user", "content": conteudo})
+                if (i + 1 < len(legado) and isinstance(legado[i + 1], dict)
+                    and legado[i + 1].get("role") == "assistant"
+                    and isinstance(legado[i + 1].get("content"), str)):
+                    historico_bruto.append({"role": "assistant", "content": legado[i + 1]["content"]})
+                    i += 1
+            i += 1
     historico = [
         {"role": m["role"], "content": m["content"]}
-        for m in memoria["canais"].get(str(cid), [])[-HISTORICO_MAX:]
-        if isinstance(m, dict)
-        and m.get("role") in ("user", "assistant")
+        for m in historico_bruto[-HISTORICO_MAX:]
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
         and isinstance(m.get("content"), str)
     ]
     return [{"role": "system", "content": sistema}, *historico, {"role": "user", "content": texto}]
@@ -308,7 +325,8 @@ def registrar_troca(
     resposta: str, notas: list[str], rotulo: str = "",
 ) -> None:
     cid_str, uid_str = str(cid), str(uid)
-    hist = memoria["canais"].setdefault(cid_str, [])
+    chave_historico = f"{cid_str}:{uid_str}"
+    hist = memoria["canais"].setdefault(chave_historico, [])
     hist.append({"role": "user", "uid": uid_str, "content": f"{nome}: {rotulo}{pergunta}"[:800]})
     hist.append({"role": "assistant", "content": resposta[:1400]})
     del hist[:-HISTORICO_MAX]
@@ -330,6 +348,10 @@ def apagar_trocas_do_usuario(uid: str, nome: str) -> int:
     uid_str = str(uid)
     removidas = 0
     for cid, hist in list(memoria["canais"].items()):
+        if cid.endswith(f":{uid_str}"):
+            removidas += sum(1 for item in hist if isinstance(item, dict) and item.get("role") == "user")
+            del memoria["canais"][cid]
+            continue
         novo, i = [], 0
         while i < len(hist):
             msg = hist[i] if isinstance(hist[i], dict) else {}
@@ -485,12 +507,11 @@ async def buscar_na_web(consulta: str) -> tuple[list[dict], str]:
         agora = time.monotonic()
         guardado = cache_busca.get(chave)
         if guardado and agora - guardado[0] < BUSCA_CACHE_MIN * 60:
-            return guardado[1], ""
+            return list(guardado[1]), ""
 
         hoje = dia_iso()
         if uso_busca["dia"] != hoje:
             uso_busca["dia"], uso_busca["n"] = hoje, 0
-            buscas_em_andamento = 0
         # Reserva uma vaga antes da busca para que pedidos simultâneos não
         # ultrapassem o limite diário.
         if BUSCA_MAX_DIA and uso_busca["n"] + buscas_em_andamento >= BUSCA_MAX_DIA:
@@ -520,7 +541,7 @@ async def buscar_na_web(consulta: str) -> tuple[list[dict], str]:
                 del cache_busca[antiga]
     return resultados, ""
 
-# ---------- IA (Gemini 3.8 Flash) ----------
+# ---------- IA (Gemini) ----------
 
 def normalizar_thinking_38(valor: str) -> str:
     v = (valor or "").strip().lower()
@@ -869,11 +890,6 @@ async def atender_interaction(
         pergunta = pergunta[:PERGUNTA_MAX]
         avisos.append(f"*(Sua pergunta era longa: li só os primeiros {PERGUNTA_MAX} caracteres.)*")
 
-    espera = segundos_de_espera(uid, "ia", COOLDOWN_SEG)
-    if espera:
-        await enviar_interaction(interaction, f"Aguarde {espera}s antes do próximo pedido.", ephemeral=True)
-        return
-
     limpar_trancas_ociosas()
     tranca = trancas_usuario.setdefault(uid, asyncio.Lock())
     if tranca.locked():
@@ -882,6 +898,10 @@ async def atender_interaction(
 
     try:
         async with tranca:
+            espera = segundos_de_espera(uid, "ia", COOLDOWN_SEG)
+            if espera:
+                await enviar_interaction(interaction, f"Aguarde {espera}s antes do próximo pedido.", ephemeral=True)
+                return
             resultados, falha_busca = [], ""
             canal = interaction.channel
             indicador = canal.typing() if hasattr(canal, "typing") else _typing_nulo()
@@ -951,10 +971,13 @@ async def on_ready():
             print("Falha ao sincronizar comandos slash:", repr(erro), flush=True)
 
 
-@tree.command(name="gemini", description="Converse com a Nexora AI")
+@tree.command(name="nexora", description="Converse com a Nexora AI")
 @app_commands.describe(pergunta="O que você deseja perguntar?")
-async def gemini(interaction: discord.Interaction, pergunta: str):
+async def nexora(interaction: discord.Interaction, pergunta: str):
     if not await preparar_interaction(interaction):
+        return
+    if not pergunta.strip():
+        await enviar_interaction(interaction, "Informe o que deseja perguntar.", ephemeral=True)
         return
     await atender_interaction(interaction, pergunta, usar_busca=False)
 
@@ -1016,6 +1039,9 @@ async def limpar_comando(interaction: discord.Interaction):
             return
     cid = str(interaction.channel_id)
     memoria["canais"].pop(cid, None)
+    for chave in list(memoria["canais"]):
+        if chave.startswith(f"{cid}:"):
+            memoria["canais"].pop(chave, None)
     salvar_memoria()
     await enviar_interaction(interaction, "Histórico deste canal apagado.", ephemeral=True)
 
